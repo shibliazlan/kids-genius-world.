@@ -10,33 +10,59 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-      - name: Install SDK
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          echo "Android SDK: $SDK"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK/cmdline-tools" -type f -name sdkmanager | head -n 1)
+          fi
+
+          test -x "$SDKMANAGER"
+
+          if [ ! -f "$SDK/platforms/android-35/android.jar" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+          echo "sdk.dir=$SDK" > local.properties
 
       - name: Create Android application
+        shell: bash
         run: |
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/java/com/kidsgenius/world
           mkdir -p app/src/main/res/drawable
 
-          cp 'index(1).html' app/src/main/assets/index.html
+          if [ -f "index.html" ]; then
+            cp "index.html" app/src/main/assets/index.html
+          elif [ -f "index(1).html" ]; then
+            cp "index(1).html" app/src/main/assets/index.html
+          else
+            echo "Game source file not found"
+            exit 1
+          fi
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -46,12 +72,14 @@ jobs:
                   gradlePluginPortal()
               }
           }
+
           dependencyResolutionManagement {
               repositories {
                   google()
                   mavenCentral()
               }
           }
+
           rootProject.name = 'KidsGeniusWorld'
           include ':app'
           EOF
@@ -62,13 +90,20 @@ jobs:
           }
           EOF
 
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
           }
+
           android {
               namespace 'com.kidsgenius.world'
               compileSdk 35
+
               defaultConfig {
                   applicationId 'com.kidsgenius.world'
                   minSdk 23
@@ -76,30 +111,44 @@ jobs:
                   versionCode 30
                   versionName '3.0'
               }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
           }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
               <queries>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE"/>
                   </intent>
               </queries>
+
               <application
                   android:label="Kids Genius World"
                   android:icon="@drawable/app_icon"
                   android:allowBackup="false"
+                  android:usesCleartextTraffic="false"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
+
                   </activity>
+
               </application>
+
           </manifest>
           EOF
 
@@ -109,10 +158,15 @@ jobs:
               android:height="108dp"
               android:viewportWidth="108"
               android:viewportHeight="108">
-              <path android:fillColor="#174B78"
+
+              <path
+                  android:fillColor="#174B78"
                   android:pathData="M0,0 L108,0 L108,108 L0,108 Z"/>
-              <path android:fillColor="#FFCF59"
+
+              <path
+                  android:fillColor="#FFCF59"
                   android:pathData="M54,10 L67,39 L99,42 L75,64 L82,96 L54,80 L26,96 L33,64 L9,42 L41,39 Z"/>
+
           </vector>
           EOF
 
@@ -124,11 +178,15 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.JavascriptInterface;
+          import android.webkit.WebResourceRequest;
           import android.speech.tts.TextToSpeech;
+          import android.speech.tts.Voice;
           import android.widget.Toast;
           import java.util.Locale;
+          import java.util.Set;
 
           public class MainActivity extends Activity {
+
               private WebView web;
               private TextToSpeech tts;
               private boolean ready = false;
@@ -136,18 +194,31 @@ jobs:
               @Override
               public void onCreate(Bundle state) {
                   super.onCreate(state);
+
                   tts = new TextToSpeech(this, status -> {
                       ready = status == TextToSpeech.SUCCESS;
                   });
 
                   web = new WebView(this);
+
                   web.getSettings().setJavaScriptEnabled(true);
                   web.getSettings().setDomStorageEnabled(true);
                   web.getSettings().setAllowFileAccess(false);
                   web.getSettings().setAllowContentAccess(false);
-                  web.addJavascriptInterface(new VoiceBridge(), "AndroidVoice");
+                  web.getSettings().setBlockNetworkLoads(true);
+
+                  web.addJavascriptInterface(
+                      new VoiceBridge(), "AndroidVoice"
+                  );
 
                   web.setWebViewClient(new WebViewClient() {
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(
+                          WebView view, WebResourceRequest request) {
+                          return true;
+                      }
+
                       @Override
                       public boolean shouldOverrideUrlLoading(
                           WebView view, String url) {
@@ -155,74 +226,174 @@ jobs:
                       }
 
                       @Override
-                      public void onPageFinished(WebView view, String url) {
+                      public void onPageFinished(
+                          WebView view, String url) {
+
                           view.evaluateJavascript(
-                              "window.speak=function(t,lang='en'){if(!sound)return;AndroidVoice.say(String(t),lang,voiceStyle);};" +
-                              "window.stop=function(){token++;AndroidVoice.stop();};" +
-                              "document.querySelector('#sound').addEventListener('click',function(){if(!sound)AndroidVoice.stop();});",
-                              null);
+                              "window.speak=function(t,lang='en'){" +
+                              "if(!sound)return;" +
+                              "AndroidVoice.say(String(t),lang,voiceStyle);" +
+                              "};" +
+                              "window.stop=function(){" +
+                              "token++;AndroidVoice.stop();" +
+                              "};" +
+                              "document.querySelector('#sound')" +
+                              ".addEventListener('click',function(){" +
+                              "if(!sound)AndroidVoice.stop();" +
+                              "});",
+                              null
+                          );
                       }
                   });
 
                   setContentView(web);
-                  web.loadUrl("file:///android_asset/index.html");
+
+                  web.loadUrl(
+                      "file:///android_asset/index.html"
+                  );
               }
 
               public class VoiceBridge {
+
                   @JavascriptInterface
-                  public void say(String text, String lang, String style) {
+                  public void say(
+                      String text,
+                      String lang,
+                      String style) {
+
                       runOnUiThread(() -> {
-                          if (!ready) {
-                              Toast.makeText(MainActivity.this,
-                                  "Voice is not ready", Toast.LENGTH_SHORT).show();
+
+                          if (!ready || tts == null) {
+                              Toast.makeText(
+                                  MainActivity.this,
+                                  "Voice is getting ready",
+                                  Toast.LENGTH_SHORT
+                              ).show();
                               return;
                           }
-                          boolean arabic = lang.startsWith("ar");
-                          int result = tts.setLanguage(
-                              arabic ? new Locale("ar") : Locale.US);
+
+                          boolean arabic =
+                              lang.startsWith("ar");
+
+                          Locale locale = arabic
+                              ? new Locale("ar")
+                              : Locale.US;
+
+                          int result =
+                              tts.setLanguage(locale);
+
                           if (result < 0) {
-                              Toast.makeText(MainActivity.this,
+                              Toast.makeText(
+                                  MainActivity.this,
                                   "Please install the required speech voice",
-                                  Toast.LENGTH_LONG).show();
+                                  Toast.LENGTH_LONG
+                              ).show();
                               return;
                           }
-                          tts.setPitch(arabic ? 1.0f :
-                              style.equals("cute") ? 1.45f :
-                              style.equals("gentle") ? 1.18f : 1.0f);
-                          tts.setSpeechRate(arabic ? 0.8f :
-                              style.equals("gentle") ? 0.78f : 0.88f);
-                          tts.speak(text, TextToSpeech.QUEUE_FLUSH,
-                              null, "kids-voice");
+
+                          Set<Voice> voices =
+                              tts.getVoices();
+
+                          Voice bestVoice = null;
+
+                          if (voices != null) {
+                              for (Voice voice : voices) {
+
+                                  if (!voice.getLocale()
+                                      .getLanguage()
+                                      .equals(locale.getLanguage())) {
+                                      continue;
+                                  }
+
+                                  if (voice.isNetworkConnectionRequired()) {
+                                      continue;
+                                  }
+
+                                  if (bestVoice == null ||
+                                      voice.getQuality() >
+                                      bestVoice.getQuality()) {
+                                      bestVoice = voice;
+                                  }
+                              }
+                          }
+
+                          if (bestVoice != null) {
+                              tts.setVoice(bestVoice);
+                          }
+
+                          float pitch = 1.0f;
+                          float speed = 0.88f;
+
+                          if (arabic) {
+                              pitch = 1.0f;
+                              speed = 0.80f;
+                          } else if ("cute".equals(style)) {
+                              pitch = 1.45f;
+                              speed = 0.88f;
+                          } else if ("gentle".equals(style)) {
+                              pitch = 1.18f;
+                              speed = 0.78f;
+                          }
+
+                          tts.setPitch(pitch);
+                          tts.setSpeechRate(speed);
+
+                          tts.speak(
+                              text,
+                              TextToSpeech.QUEUE_FLUSH,
+                              null,
+                              "kids-voice"
+                          );
                       });
                   }
 
                   @JavascriptInterface
                   public void stop() {
                       runOnUiThread(() -> {
-                          if (tts != null) tts.stop();
+                          if (tts != null) {
+                              tts.stop();
+                          }
                       });
                   }
               }
 
               @Override
               protected void onPause() {
-                  if (tts != null) tts.stop();
+                  if (tts != null) {
+                      tts.stop();
+                  }
                   super.onPause();
               }
 
               @Override
               protected void onDestroy() {
-                  if (tts != null) tts.shutdown();
+                  if (tts != null) {
+                      tts.stop();
+                      tts.shutdown();
+                  }
+
+                  if (web != null) {
+                      web.removeJavascriptInterface("AndroidVoice");
+                      web.destroy();
+                  }
+
                   super.onDestroy();
               }
           }
           EOF
 
-      - name: Build APK
-        run: gradle assembleDebug --no-daemon
+      - name: Compile Android APK
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK
+      - name: Prepare installation file
+        run: |
+          mkdir -p output
+          cp app/build/outputs/apk/debug/app-debug.apk output/Kids-Genius-World-3.0.apk
+
+      - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: Kids-Genius-World-3.0
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: output/Kids-Genius-World-3.0.apk
+          retention-days: 30
+          if-no-files-found: error
